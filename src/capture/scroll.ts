@@ -2,7 +2,7 @@
 
 import type { ScrollEvent } from '../types.js';
 import { getSessionId, getTimestamp } from './session.js';
-import { sanitizeUrl } from '../privacy/sanitize.js';
+import { pageName, isExcluded } from '../privacy/sanitize.js';
 
 type ScrollHandler = (event: ScrollEvent) => void;
 
@@ -26,10 +26,11 @@ export function resumeScrollCapture(): void { _paused = false; }
 
 function getScrollDepth(): number {
   const scrollTop = window.scrollY || document.documentElement.scrollTop;
+  const body = document.body;
   const docHeight = Math.max(
-    document.body.scrollHeight,
+    body?.scrollHeight ?? 0,
     document.documentElement.scrollHeight,
-    document.body.offsetHeight,
+    body?.offsetHeight ?? 0,
     document.documentElement.offsetHeight
   );
   const viewHeight = window.innerHeight;
@@ -40,13 +41,16 @@ function getScrollDepth(): number {
 
 function emitScroll(depth: number): void {
   if (!_handler || _paused) return;
+  // A whole page marked private (the privacy marker on <html> or <body>):
+  // its scrolling isn't counted either.
+  if (document.body && isExcluded(document.body)) return;
   _maxDepth = Math.max(_maxDepth, depth);
 
   const event: ScrollEvent = {
     sessionId: getSessionId(),
     timestamp: getTimestamp(),
     type: 'scroll',
-    url: sanitizeUrl(location.href, _stripQuery),
+    url: pageName(location.href, _stripQuery),
     viewport: { width: window.innerWidth, height: window.innerHeight },
     depth,
     maxDepth: _maxDepth,
@@ -63,10 +67,9 @@ function emitScroll(depth: number): void {
 
 function createSentinels(): void {
   removeSentinels();
-  const docHeight = Math.max(
-    document.body.scrollHeight,
-    document.documentElement.scrollHeight
-  );
+  const body = document.body;
+  if (!body) return; // no <body> yet: initScrollCapture waits for one
+  const docHeight = Math.max(body.scrollHeight, document.documentElement.scrollHeight);
 
   _sentinels = MILESTONES.map((pct) => {
     const el = document.createElement('div');
@@ -81,7 +84,7 @@ function createSentinels(): void {
       top: `${Math.floor((docHeight * pct) / 100)}px`,
       left: '0',
     });
-    document.body.appendChild(el);
+    body.appendChild(el);
     return el;
   });
 }
@@ -92,10 +95,7 @@ function removeSentinels(): void {
 }
 
 function recalculateSentinelPositions(): void {
-  const docHeight = Math.max(
-    document.body.scrollHeight,
-    document.documentElement.scrollHeight
-  );
+  const docHeight = Math.max(document.body?.scrollHeight ?? 0, document.documentElement.scrollHeight);
   _sentinels.forEach((s, i) => {
     const pct = MILESTONES[i] ?? 100;
     s.style.top = `${Math.floor((docHeight * pct) / 100)}px`;
@@ -181,15 +181,24 @@ export function initScrollCapture(handler: ScrollHandler, stripQuery = true): ()
   // Measure the page after the host has rendered. SPAs often render their content
   // after Recap.init(); measuring now would place the milestone sentinels on an
   // empty shell, where they fire immediately and lock maxDepth at 100.
-  _initTimer = setTimeout(() => {
-    _initTimer = null;
-    try {
-      createSentinels();
-      setupObserver();
-    } catch (err) {
-      console.error('[Recap] Scroll sentinel setup error:', err);
-    }
-  }, 0);
+  const setup = (): void => {
+    _initTimer = setTimeout(() => {
+      _initTimer = null;
+      try {
+        createSentinels();
+        setupObserver();
+      } catch (err) {
+        console.error('[Recap] Scroll sentinel setup error:', err);
+      }
+    }, 0);
+  };
+  if (document.body) {
+    setup();
+  } else {
+    // Started from a script in <head>, before the page has a <body>: wait for it.
+    document.addEventListener('DOMContentLoaded', setup, { once: true });
+    _cleanupFns.push(() => document.removeEventListener('DOMContentLoaded', setup));
+  }
 
   startContinuousTracking();
 

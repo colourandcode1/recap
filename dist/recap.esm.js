@@ -11,22 +11,40 @@ function generateUUID() {
   });
 }
 let _sessionId = null;
+let _kept = false;
+let _mayKeep = () => true;
 let _sessionName = null;
+function setSessionKeeping(mayKeep2) {
+  _mayKeep = mayKeep2 ?? (() => true);
+}
 function getSessionId() {
-  if (_sessionId) return _sessionId;
+  if (_sessionId && _kept) return _sessionId;
+  if (!_mayKeep()) {
+    if (!_sessionId) _sessionId = generateUUID();
+    return _sessionId;
+  }
   try {
     const stored = sessionStorage.getItem(SESSION_KEY);
     if (stored) {
       _sessionId = stored;
-      return _sessionId;
+    } else {
+      if (!_sessionId) _sessionId = generateUUID();
+      sessionStorage.setItem(SESSION_KEY, _sessionId);
     }
-    _sessionId = generateUUID();
-    sessionStorage.setItem(SESSION_KEY, _sessionId);
   } catch {
     console.warn("[Recap] sessionStorage unavailable — session ID will reset on each page load");
-    _sessionId = generateUUID();
+    if (!_sessionId) _sessionId = generateUUID();
   }
+  _kept = true;
   return _sessionId;
+}
+function resetSessionId() {
+  _sessionId = null;
+  _kept = false;
+  try {
+    sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+  }
 }
 function setSessionName(name) {
   _sessionName = name;
@@ -63,48 +81,99 @@ function sanitizeUrl(rawUrl, stripQuery = true) {
     return rawUrl.split("?")[0]?.split("#")[0] ?? rawUrl;
   }
 }
-function isExcluded(el) {
-  if (el.hasAttribute("data-ut-no-track")) return true;
-  if (el.classList.contains("ut-block")) return true;
-  let parent = el.parentElement;
-  while (parent) {
-    if (parent.hasAttribute("data-ut-no-track")) return true;
-    if (parent.classList.contains("ut-block")) return true;
-    parent = parent.parentElement;
+function sanitizeHref(rawUrl, stripQuery = true) {
+  try {
+    const base = typeof location !== "undefined" ? location.href : "https://localhost";
+    const url = new URL(rawUrl, base);
+    return url.origin + sanitizeUrl(url.href, stripQuery);
+  } catch {
+    return sanitizeUrl(rawUrl, true);
   }
-  return false;
+}
+const EXCLUDE_SELECTOR = "[data-recap-private], .recap-private, [data-ut-no-track], .ut-block";
+const MASK_SELECTOR = "[data-recap-mask], .recap-mask, .ut-mask";
+function isExcluded(el) {
+  return el.closest(EXCLUDE_SELECTOR) !== null;
 }
 function isMasked(el) {
-  if (el.classList.contains("ut-mask")) return true;
-  let parent = el.parentElement;
-  while (parent) {
-    if (parent.classList.contains("ut-mask")) return true;
-    parent = parent.parentElement;
-  }
-  return false;
+  return el.closest(MASK_SELECTOR) !== null;
 }
-function extractLabel(el) {
+let _labelMode = "text";
+function setLabelMode(mode) {
+  _labelMode = mode;
+}
+function getLabelMode() {
+  return _labelMode;
+}
+const INTERACTIVE_SELECTOR = [
+  "[data-ut-label]",
+  "a[href]",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "label",
+  "summary",
+  "option",
+  '[role="button"]',
+  '[role="link"]',
+  '[role="menuitem"]',
+  '[role="menuitemcheckbox"]',
+  '[role="menuitemradio"]',
+  '[role="tab"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[role="option"]',
+  '[role="treeitem"]',
+  "[onclick]",
+  '[tabindex]:not([tabindex="-1"])'
+].join(", ");
+function interactiveTarget(el) {
+  const hit = el.closest(INTERACTIVE_SELECTOR);
+  return hit && hit !== document.documentElement && hit !== document.body ? hit : el;
+}
+function textOf(el) {
+  const htmlEl = el;
+  return (htmlEl.innerText ?? htmlEl.textContent ?? "").trim();
+}
+function extractLabel(el, mode = _labelMode) {
   const utLabel = el.getAttribute("data-ut-label");
   if (utLabel) return utLabel.trim();
+  if (mode === "none" || isMasked(el)) return null;
   const ariaLabel = el.getAttribute("aria-label");
-  if (ariaLabel) return ariaLabel.trim();
-  const labelledBy = el.getAttribute("aria-labelledby");
+  if (ariaLabel?.trim()) return ariaLabel.trim();
+  const labelledBy = mode === "text" ? el.getAttribute("aria-labelledby") : null;
   if (labelledBy) {
-    const ref = document.getElementById(labelledBy);
-    if (ref?.textContent) return ref.textContent.trim().slice(0, 80);
+    const parts = labelledBy.split(/\s+/).map((id) => id ? document.getElementById(id) : null).filter((ref) => !!ref && !isMasked(ref) && !isExcluded(ref)).map((ref) => textOf(ref)).filter(Boolean);
+    if (parts.length) return parts.join(" ").slice(0, 80);
   }
   const title = el.getAttribute("title");
-  if (title) return title.trim();
+  if (title?.trim()) return title.trim();
   const alt = el.getAttribute("alt");
-  if (alt) return alt.trim();
-  if (!isMasked(el)) {
-    const htmlEl = el;
-    const text = (htmlEl.innerText ?? htmlEl.textContent ?? "").trim();
-    if (text.length > 0) return text.slice(0, 50);
+  if (alt?.trim()) return alt.trim();
+  if (mode === "text") {
+    const t = textOf(el);
+    if (t.length > 0) return t.slice(0, 50);
   }
   const placeholder = el.getAttribute("placeholder");
-  if (placeholder) return placeholder.trim();
+  if (placeholder?.trim()) return placeholder.trim();
   return null;
+}
+let _screenNamer = null;
+function setScreenNamer(fn) {
+  _screenNamer = fn ?? null;
+}
+function pageName(rawUrl, stripQuery = true) {
+  const path = sanitizeUrl(rawUrl, stripQuery);
+  if (!_screenNamer) return path;
+  try {
+    const named = _screenNamer(path);
+    return typeof named === "string" && named.trim() ? named.trim() : path;
+  } catch (err) {
+    console.error("[Recap] screenName threw; using the path:", err);
+    return path;
+  }
 }
 function nearestHeading(el) {
   const headings = /* @__PURE__ */ new Set(["H1", "H2", "H3", "H4", "H5", "H6"]);
@@ -115,6 +184,7 @@ function nearestHeading(el) {
     while (sib && steps < 20) {
       steps++;
       if (headings.has(sib.tagName)) {
+        if (isMasked(sib) || isExcluded(sib)) return null;
         const htmlSib = sib;
         const text = (htmlSib.innerText ?? htmlSib.textContent ?? "").trim();
         return text.slice(0, 80) || null;
@@ -126,19 +196,22 @@ function nearestHeading(el) {
   }
   return null;
 }
+function usableId(id) {
+  return id !== "" && !id.includes("@") && !/\d{3}/.test(id);
+}
 function cssEscape(value) {
   if (typeof CSS !== "undefined" && CSS.escape) return CSS.escape(value);
   return value.replace(/([^\w-])/g, "\\$1").replace(/^(\d)/, "\\3$1 ");
 }
 function generateSelector(el) {
-  if (el.id) return `#${cssEscape(el.id)}`;
+  if (usableId(el.id)) return `#${cssEscape(el.id)}`;
   const utLabel = el.getAttribute("data-ut-label");
   if (utLabel) return `[data-ut-label="${utLabel.replace(/"/g, '\\"')}"]`;
   const segments = [];
   let current = el;
   while (current && current !== document.body && segments.length < 5) {
     const tag = current.tagName.toLowerCase();
-    if (current.id && current !== el) {
+    if (current !== el && usableId(current.id)) {
       segments.push(`#${cssEscape(current.id)}`);
       break;
     }
@@ -195,9 +268,10 @@ function resumeClickCapture() {
 }
 function onDocumentClick(e) {
   try {
-    const target = e.target;
-    if (!target || !_handler$2 || _paused$2) return;
-    if (isExcluded(target)) return;
+    const hit = e.target;
+    if (!hit || !_handler$2 || _paused$2 || typeof hit.closest !== "function") return;
+    if (isExcluded(hit)) return;
+    const target = interactiveTarget(hit);
     const tag = target.tagName.toUpperCase();
     const viewport = {
       width: window.innerWidth,
@@ -208,14 +282,14 @@ function onDocumentClick(e) {
     const elementY = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0;
     const selector = generateSelector(target);
     const label = extractLabel(target);
-    const heading = nearestHeading(target);
+    const heading = getLabelMode() === "text" ? nearestHeading(target) : null;
     const region = getPageRegion(e.clientX, e.clientY, viewport);
     const dataAttributes = extractDataAttributes(target);
     const event = {
       sessionId: getSessionId(),
       timestamp: getTimestamp(),
       type: "click",
-      url: sanitizeUrl(location.href, _stripQuery$2),
+      url: pageName(location.href, _stripQuery$2),
       viewport,
       pageX: e.pageX,
       pageY: e.pageY,
@@ -244,7 +318,7 @@ function initClickCapture(handler, stripQuery = true) {
     _handler$2 = null;
   };
 }
-const MILESTONES = [25, 50, 75, 100];
+const MILESTONES$1 = [25, 50, 75, 100];
 const INCREMENT_THRESHOLD = 5;
 let _handler$1 = null;
 let _stripQuery$1 = true;
@@ -265,10 +339,11 @@ function resumeScrollCapture() {
 }
 function getScrollDepth() {
   const scrollTop = window.scrollY || document.documentElement.scrollTop;
+  const body = document.body;
   const docHeight = Math.max(
-    document.body.scrollHeight,
+    body?.scrollHeight ?? 0,
     document.documentElement.scrollHeight,
-    document.body.offsetHeight,
+    body?.offsetHeight ?? 0,
     document.documentElement.offsetHeight
   );
   const viewHeight = window.innerHeight;
@@ -278,12 +353,13 @@ function getScrollDepth() {
 }
 function emitScroll(depth) {
   if (!_handler$1 || _paused$1) return;
+  if (document.body && isExcluded(document.body)) return;
   _maxDepth = Math.max(_maxDepth, depth);
   const event = {
     sessionId: getSessionId(),
     timestamp: getTimestamp(),
     type: "scroll",
-    url: sanitizeUrl(location.href, _stripQuery$1),
+    url: pageName(location.href, _stripQuery$1),
     viewport: { width: window.innerWidth, height: window.innerHeight },
     depth,
     maxDepth: _maxDepth
@@ -296,11 +372,10 @@ function emitScroll(depth) {
 }
 function createSentinels() {
   removeSentinels();
-  const docHeight = Math.max(
-    document.body.scrollHeight,
-    document.documentElement.scrollHeight
-  );
-  _sentinels = MILESTONES.map((pct) => {
+  const body = document.body;
+  if (!body) return;
+  const docHeight = Math.max(body.scrollHeight, document.documentElement.scrollHeight);
+  _sentinels = MILESTONES$1.map((pct) => {
     const el = document.createElement("div");
     el.setAttribute("aria-hidden", "true");
     el.setAttribute("data-recap-sentinel", String(pct));
@@ -313,7 +388,7 @@ function createSentinels() {
       top: `${Math.floor(docHeight * pct / 100)}px`,
       left: "0"
     });
-    document.body.appendChild(el);
+    body.appendChild(el);
     return el;
   });
 }
@@ -322,12 +397,9 @@ function removeSentinels() {
   _sentinels = [];
 }
 function recalculateSentinelPositions() {
-  const docHeight = Math.max(
-    document.body.scrollHeight,
-    document.documentElement.scrollHeight
-  );
+  const docHeight = Math.max(document.body?.scrollHeight ?? 0, document.documentElement.scrollHeight);
   _sentinels.forEach((s, i) => {
-    const pct = MILESTONES[i] ?? 100;
+    const pct = MILESTONES$1[i] ?? 100;
     s.style.top = `${Math.floor(docHeight * pct / 100)}px`;
   });
 }
@@ -389,15 +461,23 @@ function initScrollCapture(handler, stripQuery = true) {
   _stripQuery$1 = stripQuery;
   _maxDepth = 0;
   _lastLoggedDepth = 0;
-  _initTimer = setTimeout(() => {
-    _initTimer = null;
-    try {
-      createSentinels();
-      setupObserver();
-    } catch (err) {
-      console.error("[Recap] Scroll sentinel setup error:", err);
-    }
-  }, 0);
+  const setup = () => {
+    _initTimer = setTimeout(() => {
+      _initTimer = null;
+      try {
+        createSentinels();
+        setupObserver();
+      } catch (err) {
+        console.error("[Recap] Scroll sentinel setup error:", err);
+      }
+    }, 0);
+  };
+  if (document.body) {
+    setup();
+  } else {
+    document.addEventListener("DOMContentLoaded", setup, { once: true });
+    _cleanupFns$1.push(() => document.removeEventListener("DOMContentLoaded", setup));
+  }
   startContinuousTracking();
   window.addEventListener("resize", onResize, { passive: true });
   _cleanupFns$1.push(() => window.removeEventListener("resize", onResize));
@@ -469,9 +549,9 @@ function emit(from, to, method) {
 }
 function patchHistoryMethod(original, method) {
   return function(data, unused, url) {
-    const from = sanitizeUrl(_currentUrl || location.href, _stripQuery);
+    const from = pageName(_currentUrl || location.href, _stripQuery);
     original.call(this, data, unused, url);
-    const to = sanitizeUrl(location.href, _stripQuery);
+    const to = pageName(location.href, _stripQuery);
     if (from !== to) {
       _currentUrl = location.href;
       emit(from, to, method);
@@ -480,8 +560,8 @@ function patchHistoryMethod(original, method) {
 }
 function onPopState() {
   try {
-    const from = sanitizeUrl(_currentUrl || "", _stripQuery);
-    const to = sanitizeUrl(location.href, _stripQuery);
+    const from = pageName(_currentUrl || "", _stripQuery);
+    const to = pageName(location.href, _stripQuery);
     _currentUrl = location.href;
     emit(from, to, "popstate");
   } catch (err) {
@@ -490,19 +570,24 @@ function onPopState() {
 }
 function onHashChange() {
   try {
-    const from = sanitizeUrl(_currentUrl || "", _stripQuery);
-    const to = sanitizeUrl(location.href, _stripQuery);
+    const from = pageName(_currentUrl || "", _stripQuery);
+    const to = pageName(location.href, _stripQuery);
     _currentUrl = location.href;
     emit(from, to, "hashchange");
   } catch (err) {
     console.error("[Recap] hashchange handler error:", err);
   }
 }
+function emitCurrentPage() {
+  if (!_handler) return;
+  _currentUrl = location.href;
+  emit("", pageName(location.href, _stripQuery), "pageload");
+}
 function initNavigationCapture(handler, stripQuery = true) {
   _handler = handler;
   _stripQuery = stripQuery;
   _currentUrl = location.href;
-  emit("", sanitizeUrl(location.href, _stripQuery), "pageload");
+  emit("", pageName(location.href, _stripQuery), "pageload");
   history.pushState = patchHistoryMethod(_originalPushState, "pushState");
   history.replaceState = patchHistoryMethod(_originalReplaceState, "replaceState");
   window.addEventListener("popstate", onPopState);
@@ -578,6 +663,7 @@ const DB_VERSION = 1;
 const STORE_NAME = "events";
 const RETENTION_DAYS = 30;
 let _db = null;
+let _opening = null;
 let _unavailable = false;
 const _memoryStore = [];
 function openDB() {
@@ -586,30 +672,63 @@ function openDB() {
     req.onupgradeneeded = (e) => {
       const db = e.target.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, {
+        const store2 = db.createObjectStore(STORE_NAME, {
           keyPath: "id",
           autoIncrement: true
         });
-        store.createIndex("sessionId", "sessionId", { unique: false });
-        store.createIndex("timestamp", "timestamp", { unique: false });
-        store.createIndex("type", "type", { unique: false });
+        store2.createIndex("sessionId", "sessionId", { unique: false });
+        store2.createIndex("timestamp", "timestamp", { unique: false });
+        store2.createIndex("type", "type", { unique: false });
       }
     };
-    req.onsuccess = (e) => resolve(e.target.result);
+    req.onsuccess = (e) => {
+      const db = e.target.result;
+      db.onversionchange = () => {
+        db.close();
+        if (_db === db) _db = null;
+      };
+      resolve(db);
+    };
     req.onerror = (e) => reject(e.target.error);
   });
 }
 async function getDB() {
   if (_unavailable) return null;
   if (_db) return _db;
-  try {
-    _db = await openDB();
-    return _db;
-  } catch {
-    _unavailable = true;
-    console.warn("[Recap] IndexedDB unavailable — events stored in memory only");
-    return null;
+  if (!_opening) {
+    _opening = openDB().then((db) => {
+      _db = db;
+      return db;
+    }).catch(() => {
+      _unavailable = true;
+      console.warn("[Recap] IndexedDB unavailable — events stored in memory only");
+      return null;
+    }).finally(() => {
+      _opening = null;
+    });
   }
+  return _opening;
+}
+async function deleteLocalData() {
+  _memoryStore.length = 0;
+  if (_opening) await _opening;
+  const db = _db;
+  _db = null;
+  try {
+    db?.close();
+  } catch {
+  }
+  if (typeof indexedDB === "undefined") return;
+  await new Promise((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(DB_NAME);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 async function saveEvents(events) {
   if (events.length === 0) return;
@@ -619,9 +738,15 @@ async function saveEvents(events) {
     return;
   }
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    events.forEach((e) => store.add(e));
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, "readwrite");
+    } catch {
+      resolve();
+      return;
+    }
+    const store2 = tx.objectStore(STORE_NAME);
+    events.forEach((e) => store2.add(e));
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -1746,6 +1871,9 @@ function eventsInVisit(events, visit) {
     (e) => e.url === visit.pagePath && e.timestamp >= visit.visitStartMs && (visit.visitEndMs === null || e.timestamp < visit.visitEndMs)
   );
 }
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
 const PREFIX$1 = "recap-panel";
 const TAG_CONFIG = {
   backtrack: { bg: "#451a03", color: "#fdba74" },
@@ -1785,7 +1913,7 @@ function renderRow(visit, index) {
       class="${PREFIX$1}-tl-row"
     >
       <span style="font-family:ui-monospace,monospace;font-size:11px;color:var(--muted-foreground);min-width:36px;flex-shrink:0">${formatArrival(visit.arrivalTime)}</span>
-      <span style="font-size:12px;color:var(--foreground);font-family:ui-monospace,monospace;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${visit.pagePath}</span>
+      <span style="font-size:12px;color:var(--foreground);font-family:ui-monospace,monospace;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(visit.pagePath)}</span>
       ${visitMeta}
       <span style="font-size:11px;${durationStyle};flex-shrink:0;min-width:72px;text-align:right">${formatDuration$1(visit.duration)}</span>
       <span style="display:flex;flex-wrap:wrap;gap:2px;flex-shrink:0">${tags}</span>
@@ -2592,7 +2720,7 @@ async function openPanel() {
   _panelRoot = document.createElement("div");
   _panelRoot.className = `${PREFIX}-root`;
   _panelRoot.setAttribute("data-recap-panel", "true");
-  _panelRoot.setAttribute("data-ut-no-track", "");
+  _panelRoot.setAttribute("data-recap-private", "");
   render(_panelRoot, _sessions);
   document.body.appendChild(_panelRoot);
   _origPushState = history.pushState.bind(history);
@@ -2615,7 +2743,7 @@ function render(root, sessions) {
         </option>`
   ).join("");
   const filterBar = _heatmapFilter ? `<div class="${PREFIX}-filter-bar">
-         <span>Showing: <strong>${_heatmapFilter.pagePath}</strong>${_heatmapFilter.label ? ` — ${_heatmapFilter.label}` : ""}</span>
+         <span>Showing: <strong>${escapeHtml(_heatmapFilter.pagePath)}</strong>${_heatmapFilter.label ? ` — ${escapeHtml(_heatmapFilter.label)}` : ""}</span>
          <button class="${PREFIX}-filter-clear" id="${PREFIX}-btn-clear-filter">× clear</button>
        </div>` : "";
   const heatmapTabContent = `
@@ -2990,74 +3118,1223 @@ function initTouchTrigger(onTrigger, options = {}) {
     document.removeEventListener("touchcancel", onTouchEndOrCancel);
   };
 }
+const KEY_SWITCH = "recap-switch";
+function isSwitch(v) {
+  return v === "on" || v === "record" || v === "off";
+}
+function readTabSwitch(search) {
+  let asked = null;
+  try {
+    asked = new URLSearchParams(search).get("recap");
+  } catch {
+    asked = null;
+  }
+  const v = asked?.trim().toLowerCase();
+  if (isSwitch(v)) {
+    try {
+      sessionStorage.setItem(KEY_SWITCH, v);
+    } catch {
+    }
+    return v;
+  }
+  if (v === "auto") {
+    try {
+      sessionStorage.removeItem(KEY_SWITCH);
+    } catch {
+    }
+    return null;
+  }
+  try {
+    const saved = sessionStorage.getItem(KEY_SWITCH);
+    return isSwitch(saved) ? saved : null;
+  } catch {
+    return null;
+  }
+}
+function hostOf(entry) {
+  let h = entry.trim().toLowerCase();
+  if (h.includes("://")) {
+    try {
+      h = new URL(h).hostname;
+    } catch {
+    }
+  }
+  return h.replace(/\/.*$/, "").replace(/:\d+$/, "").replace(/\.$/, "");
+}
+function hostAllowed(hostname, hosts) {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return hosts.some((entry) => {
+    if (typeof entry !== "string") return false;
+    const h = hostOf(entry);
+    if (!h) return false;
+    if (h.startsWith("*.")) return host.endsWith(h.slice(1)) && host.length > h.length - 1;
+    return host === h;
+  });
+}
+function pathExcluded(path, excludes) {
+  if (!excludes || excludes.length === 0) return false;
+  return excludes.some((x) => {
+    if (x instanceof RegExp) {
+      x.lastIndex = 0;
+      return x.test(path);
+    }
+    if (typeof x !== "string") return false;
+    const prefix = x.trim();
+    if (!prefix) return false;
+    return path.startsWith(prefix.startsWith("/") ? prefix : `/${prefix}`);
+  });
+}
+function inFrame() {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+function gpcOn() {
+  try {
+    return typeof navigator !== "undefined" && navigator.globalPrivacyControl === true;
+  } catch {
+    return false;
+  }
+}
+function secretKeyKind(key) {
+  if (typeof key !== "string") return null;
+  const k = key.trim();
+  if (k.startsWith("sb_secret_")) return "sb_secret";
+  const parts = k.split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = JSON.parse(atob(b64 + "=".repeat((4 - b64.length % 4) % 4)));
+    return payload && payload.role === "service_role" ? "service_role" : null;
+  } catch {
+    return null;
+  }
+}
+function secretKeyMessage(kind) {
+  const name = kind === "service_role" ? "the service_role key" : "a secret key (sb_secret_…)";
+  return `[Recap] Not starting: the Supabase key given is ${name}. It gives full access to your database and must never be in a web page, so Recap sends nothing. Use the anon or publishable key (Supabase: Project Settings, API keys), and rotate this secret key now: anyone who loaded the page can read it.`;
+}
+const URL_ATTRS = /* @__PURE__ */ new Set(["href", "src", "xlink:href", "background", "poster", "data", "action", "formaction"]);
+const RESOLVE_ATTRS = /* @__PURE__ */ new Set(["action", "formaction", "poster"]);
+const SECRET_META = /csrf|xsrf|token|nonce|secret|api[-_]?key/i;
+const CSS_URL = /url\((?:(')([^']*)'|(")([^"]*)"|([^)]*))\)/gi;
+const ABSOLUTE = /^(https?:)?\/\//i;
+const IMAGE_OPTIMISERS = {
+  "/_next/image": { image: "url", others: ["w", "q"] },
+  "/_image": { image: "href", others: ["w", "h", "q", "f"] }
+};
+function keepsImageQuery(u) {
+  const known = IMAGE_OPTIMISERS[u.pathname];
+  if (!known || !u.searchParams.has(known.image)) return false;
+  for (const [k, v] of u.searchParams) {
+    if (k === known.image) {
+      if (!v.startsWith("/") || v.startsWith("//") || /[?#]/.test(v)) return false;
+    } else if (!known.others.includes(k) || !/^[\w.-]*$/.test(v)) {
+      return false;
+    }
+  }
+  return true;
+}
+function isSecretMeta(attrs) {
+  return ["name", "property", "itemprop"].some((k) => typeof attrs[k] === "string" && SECRET_META.test(attrs[k]));
+}
+class DomCleaner {
+  constructor(keepQuery) {
+    this.keepQuery = keepQuery;
+    this.secretMetaIds = /* @__PURE__ */ new Set();
+  }
+  /** An rrweb event as it may be stored. Unchanged parts are shared, never copied. */
+  clean(e) {
+    const data = e["data"];
+    if (!data || typeof data !== "object") return e;
+    switch (e.type) {
+      case 4: {
+        if (typeof data["href"] !== "string") return e;
+        return { ...e, data: { ...data, href: sanitizeHref(data["href"], !this.keepQuery) } };
+      }
+      case 2: {
+        this.secretMetaIds.clear();
+        const node = data["node"];
+        if (!node || typeof node !== "object") return e;
+        const cleaned = this.node(node);
+        return cleaned === node ? e : { ...e, data: { ...data, node: cleaned } };
+      }
+      case 3: {
+        if (data["source"] !== 0) return e;
+        const out = {};
+        const adds = data["adds"];
+        if (Array.isArray(adds)) {
+          const next = this.list(adds, (a) => {
+            if (!a || typeof a !== "object" || !a.node) return a;
+            const node = this.node(a.node);
+            return node === a.node ? a : { ...a, node };
+          });
+          if (next !== adds) out["adds"] = next;
+        }
+        const attributes = data["attributes"];
+        if (Array.isArray(attributes)) {
+          const next = this.list(attributes, (m) => {
+            if (!m || typeof m !== "object" || !m.attributes || typeof m.attributes !== "object") return m;
+            let attrs = this.attrs(m.attributes);
+            if (typeof m.id === "number" && this.secretMetaIds.has(m.id) && typeof attrs["content"] === "string") {
+              attrs = { ...attrs, content: "" };
+            }
+            return attrs === m.attributes ? m : { ...m, attributes: attrs };
+          });
+          if (next !== attributes) out["attributes"] = next;
+        }
+        return Object.keys(out).length ? { ...e, data: { ...data, ...out } } : e;
+      }
+      default:
+        return e;
+    }
+  }
+  /** `items` with `fn` applied, or the same array when nothing changed. */
+  list(items, fn) {
+    let out = null;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const next = fn(item);
+      if (next !== item) (out ?? (out = items.slice()))[i] = next;
+    }
+    return out ?? items;
+  }
+  node(n) {
+    let changed = null;
+    if (n.type === 2 && n.attributes && typeof n.attributes === "object") {
+      let attrs = this.attrs(n.attributes);
+      if (n.tagName === "meta" && isSecretMeta(n.attributes)) {
+        if (typeof n.id === "number") this.secretMetaIds.add(n.id);
+        if (typeof attrs["content"] === "string" && attrs["content"]) attrs = { ...attrs, content: "" };
+      }
+      if (attrs !== n.attributes) changed = { attributes: attrs };
+    }
+    if (n.type === 3 && n.isStyle && typeof n.textContent === "string") {
+      const text = this.css(n.textContent);
+      if (text !== n.textContent) changed = { ...changed, textContent: text };
+    }
+    if (Array.isArray(n.childNodes)) {
+      const kids = this.list(n.childNodes, (c) => c && typeof c === "object" ? this.node(c) : c);
+      if (kids !== n.childNodes) changed = { ...changed, childNodes: kids };
+    }
+    return changed ? { ...n, ...changed } : n;
+  }
+  attrs(attrs) {
+    let out = null;
+    for (const [key, value] of Object.entries(attrs)) {
+      const name = key.toLowerCase();
+      let next = value;
+      if (typeof value === "string" && value) {
+        if (name === "srcset") next = this.srcset(value);
+        else if (name === "style" || name === "_csstext") next = this.css(value);
+        else if (URL_ATTRS.has(name)) next = this.url(value, RESOLVE_ATTRS.has(name));
+      } else if (name === "style" && value && typeof value === "object") {
+        next = this.styleChange(value);
+      }
+      if (next !== value) (out ?? (out = { ...attrs }))[key] = next;
+    }
+    return out ?? attrs;
+  }
+  styleChange(style) {
+    let out = null;
+    for (const [prop, v] of Object.entries(style)) {
+      let next = v;
+      if (typeof v === "string") next = this.css(v);
+      else if (Array.isArray(v) && typeof v[0] === "string") {
+        const css = this.css(v[0]);
+        if (css !== v[0]) next = [css, ...v.slice(1)];
+      }
+      if (next !== v) (out ?? (out = { ...style }))[prop] = next;
+    }
+    return out ?? style;
+  }
+  /**
+   * A same-origin http(s) address without its hash and (unless kept) its query string. Anything
+   * else (other sites, data:, blob:, javascript:, relative values rrweb kept on purpose) is unchanged.
+   */
+  url(value, resolveRelative = false) {
+    const v = value.trim();
+    if (!v || !resolveRelative && !ABSOLUTE.test(v)) return value;
+    if (typeof location === "undefined") return value;
+    let u;
+    try {
+      u = new URL(v, location.href);
+    } catch {
+      return value;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:" || u.origin !== location.origin) return value;
+    if (!u.search && !u.hash) return value;
+    const query = this.keepQuery || keepsImageQuery(u) ? u.search : "";
+    return u.origin + u.pathname + query;
+  }
+  srcset(value) {
+    const parts = value.split(/,\s+/);
+    let changed = false;
+    const out = parts.map((part) => {
+      const m = /^(\s*)(\S+)(.*)$/s.exec(part);
+      if (!m) return part;
+      const url = this.url(m[2]);
+      if (url === m[2]) return part;
+      changed = true;
+      return `${m[1]}${url}${m[3]}`;
+    });
+    return changed ? out.join(", ") : value;
+  }
+  css(text) {
+    if (!/url\(/i.test(text)) return text;
+    return text.replace(CSS_URL, (whole, q1, p1, q2, p2, p3) => {
+      const raw = p1 ?? p2 ?? p3 ?? "";
+      const quote = q1 ?? q2 ?? "";
+      const url = this.url(raw.trim());
+      return url === raw.trim() ? whole : `url(${quote}${url}${quote})`;
+    });
+  }
+}
+const REMOTE_SDK_VERSION = "web-0.3.2";
+const EDITABLE_SELECTOR = '[contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+const MASK_INPUT_OPTIONS = {
+  color: true,
+  date: true,
+  "datetime-local": true,
+  email: true,
+  month: true,
+  number: true,
+  range: true,
+  search: true,
+  tel: true,
+  text: true,
+  time: true,
+  url: true,
+  week: true,
+  textarea: true,
+  select: true,
+  password: true,
+  hidden: true,
+  file: true
+};
+function maskTextSelectorFor(maskText) {
+  if (maskText === true) return "*";
+  const extra = typeof maskText === "string" ? maskText.trim() : "";
+  return [MASK_SELECTOR, EDITABLE_SELECTOR, extra].filter(Boolean).join(", ");
+}
+function isValidSelector(selector) {
+  try {
+    document.createDocumentFragment().querySelector(selector);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function canvasFps(canvas) {
+  if (canvas === true) return 2;
+  return typeof canvas === "number" && Number.isFinite(canvas) && canvas > 0 ? canvas : 0;
+}
+let _defaultRrwebSrc = null;
+let _defaultRrwebIntegrity = null;
+const _loads = /* @__PURE__ */ new Map();
+function loadScript(src, integrity) {
+  const known = _loads.get(src);
+  if (known) return known;
+  const p = new Promise((resolve, reject) => {
+    try {
+      const s = document.createElement("script");
+      s.src = src;
+      s.async = true;
+      if (integrity) {
+        s.integrity = integrity;
+        s.crossOrigin = "anonymous";
+      }
+      s.onload = () => resolve();
+      s.onerror = () => {
+        s.remove();
+        reject(new Error(`could not load ${src}`));
+      };
+      (document.head ?? document.documentElement).appendChild(s);
+    } catch (err) {
+      reject(err);
+    }
+  });
+  _loads.set(src, p);
+  p.catch(() => _loads.delete(src));
+  return p;
+}
+function pageRecord() {
+  return globalThis.rrweb?.record;
+}
+function ownRecord() {
+  return globalThis.RecapRrweb?.record;
+}
+const KEY_START = "recap-remote-start";
+const KEY_UPLOADED = "recap-remote-uploaded";
+const KEY_SAMPLED = "recap-remote-sampled";
+const KEY_ANON = "recap-remote-anon";
+const KEY_REC = "recap-remote-rec";
+const MAX_PROPS_BYTES = 8 * 1024;
+const MILESTONES = [25, 50, 75, 100];
+const MAX_BATCH = 200;
+const KEEPALIVE_LIMIT = 6e4;
+const DOM_CHUNK_BYTES = 4e5;
+const DOM_CHUNK_EVENTS = 2e3;
+const DOM_EVENT_MAX_BYTES = 25e5;
+const DOM_SNAPSHOT_WARN_BYTES = 2e6;
+const DOM_BUFFER_MAX_BYTES = 5e6;
+function utf8Bytes(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 128) n += 1;
+    else if (c < 2048) n += 2;
+    else if (c >= 55296 && c <= 56319) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
+function retryable(err) {
+  const status = err.status;
+  return status === void 0 || status === 408 || status === 429 || status >= 500;
+}
+function uuid() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.random() * 16 | 0;
+    return (c === "x" ? r : r & 3 | 8).toString(16);
+  });
+}
+function store(kind, key, value) {
+  try {
+    const s = kind === "session" ? sessionStorage : localStorage;
+    if (value !== void 0) s.setItem(key, value);
+    return s.getItem(key);
+  } catch {
+    return value ?? null;
+  }
+}
+function browserInfo() {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const model = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : null;
+  const os = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Mac OS X/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : null;
+  return { model, os };
+}
+function forgetRemoteSession() {
+  for (const key of [KEY_START, KEY_UPLOADED, KEY_SAMPLED, KEY_REC]) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+    }
+  }
+  try {
+    localStorage.removeItem(KEY_ANON);
+  } catch {
+  }
+}
+function recordingSelectors(o) {
+  const own = [
+    ["recordings.blockSelector", o.blockSelector],
+    ["recordings.maskText (data-mask-text)", typeof o.maskText === "string" ? o.maskText : void 0]
+  ];
+  for (const [option, value] of own) {
+    if (value === void 0 || value === null) continue;
+    if (typeof value !== "string" || value.trim() && !isValidSelector(value)) {
+      console.error(`[Recap] recordings are off for this page: ${option} is not a valid CSS selector: ${String(value)}`);
+      return null;
+    }
+  }
+  const block = [EXCLUDE_SELECTOR, o.blockSelector?.trim()].filter(Boolean).join(", ");
+  const mask = maskTextSelectorFor(o.maskText);
+  if (!isValidSelector(block) || !isValidSelector(mask)) {
+    console.error("[Recap] recordings are off for this page: this browser does not accept the privacy selectors");
+    return null;
+  }
+  return { block, mask };
+}
+class RemoteSink {
+  constructor(config, fetchFn = (...a) => fetch(...a), opts = {}) {
+    this.queue = [];
+    this.screen = null;
+    this.scrollMax = /* @__PURE__ */ new Map();
+    this.chain = Promise.resolve();
+    this.timer = null;
+    this.stopFns = [];
+    this.keepaliveBytes = 0;
+    this.domBuffer = [];
+    this.domBytes = 0;
+    this.domSending = false;
+    this.stopRecording = null;
+    this.recordFn = null;
+    this.active = false;
+    this.recordingBlocked = false;
+    this.recordingEnded = false;
+    this.live = false;
+    this.recordRun = 0;
+    this.recordPaused = false;
+    this.recOpts = null;
+    this.recSelectors = null;
+    if (!config.appId) throw new Error("Recap: remote.appId is required");
+    if (!config.supabase && !config.endpoint) throw new Error("Recap: remote needs supabase or endpoint");
+    this.config = config;
+    this.fetchFn = fetchFn;
+    this.opts = opts;
+    this.cleaner = new DomCleaner(config.stripQueryParams === false);
+    this.sessionId = getSessionId();
+    const savedStart = Number(store("session", KEY_START));
+    this.startMs = savedStart > 0 ? savedStart : Date.now();
+    if (!(savedStart > 0)) store("session", KEY_START, String(this.startMs));
+    this.uploaded = store("session", KEY_UPLOADED) === this.sessionId;
+    const savedSample = store("session", KEY_SAMPLED);
+    this.sampled = opts.sampleIn === true || (savedSample !== null ? savedSample === "1" : Math.random() < (config.sampleRate ?? 1));
+    store("session", KEY_SAMPLED, this.sampled ? "1" : "0");
+  }
+  /** Start sending. Returns false if this session wasn't sampled, or the key is a secret one. */
+  start() {
+    const secret = secretKeyKind(this.config.supabase?.anonKey);
+    if (secret) {
+      console.error(secretKeyMessage(secret));
+      return false;
+    }
+    if (!this.sampled) return false;
+    this.active = true;
+    this.timer = setInterval(() => void this.flush(), this.config.flushIntervalMs ?? 5e3);
+    const onVis = () => {
+      const hidden = document.visibilityState === "hidden";
+      this.push("app_state", { state: hidden ? "background" : "active" });
+      if (hidden) this.flushOnExit();
+    };
+    const onHide = () => this.flushOnExit();
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", onHide);
+    this.stopFns.push(
+      () => document.removeEventListener("visibilitychange", onVis),
+      () => window.removeEventListener("pagehide", onHide)
+    );
+    this.startRecording();
+    this.log(`session ${this.sessionId} sending to the dashboard`);
+    return true;
+  }
+  stop() {
+    this.active = false;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.stopRecorder();
+    this.stopFns.forEach((f) => f());
+    this.stopFns = [];
+    void this.flush();
+  }
+  /**
+   * The visitor opted out: stop at once and delete everything not yet sent (events and
+   * recording). This tab's session and the browser's random id are forgotten too, so a later
+   * opt-in starts a new session that can't be linked to earlier visits.
+   */
+  discard() {
+    this.active = false;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.stopFns.forEach((f) => f());
+    this.stopFns = [];
+    this.endRecording("opted out: recording stopped");
+    this.queue = [];
+    forgetRemoteSession();
+  }
+  getSessionId() {
+    return this.sessionId;
+  }
+  /** Whether this tab's page is being recorded now. */
+  isRecordingPage() {
+    return this.recordFn !== null && !this.recordingBlocked && !this.recordPaused;
+  }
+  /**
+   * Stop recording the page for the rest of this page load, and don't start (or finish loading) a
+   * recorder. What was recorded before is still sent. Used when a single-page app goes to a path
+   * in excludePaths: the private page can stay on screen for a moment after the address changes,
+   * so a fresh snapshot taken when it leaves could still show it.
+   */
+  blockRecording(reason) {
+    if (this.recordingBlocked) return;
+    this.recordingBlocked = true;
+    if (this.recordFn) this.log(reason);
+    this.stopRecorder();
+  }
+  /** Feed one event from the web tracker's capture layers. */
+  handle(event) {
+    if (!this.sampled) return;
+    switch (event.type) {
+      case "navigation": {
+        this.followPath();
+        if (event.to === this.screen) return;
+        const from = this.screen;
+        this.screen = event.to;
+        this.push("screen", { from, method: event.method });
+        return;
+      }
+      case "click": {
+        const w = window.innerWidth || 1;
+        const h = window.innerHeight || 1;
+        this.push("tap", {
+          x: Math.round(event.clientX),
+          y: Math.round(event.clientY),
+          nx: Math.min(1, Math.max(0, event.clientX / w)),
+          ny: Math.min(1, Math.max(0, event.clientY / h)),
+          label: event.label,
+          selector: event.selector,
+          tag: event.tagName,
+          pageY: Math.round(event.pageY)
+        });
+        return;
+      }
+      case "scroll": {
+        const key = this.screen ?? "";
+        const prev = this.scrollMax.get(key) ?? 0;
+        const d = Math.max(0, Math.min(100, Math.round(event.depth)));
+        if (d <= prev) return;
+        this.scrollMax.set(key, d);
+        const crossed = MILESTONES.filter((m) => prev < m && d >= m);
+        if (crossed.length) this.push("scroll", { depth: crossed[crossed.length - 1], maxDepth: d });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+  /**
+   * A custom event, e.g. track('added_to_basket', { sku: 'A1' }). The properties are copied as JSON
+   * now: ones that can't be (circular, BigInt) or come to more than 8 KB drop the event, so one bad
+   * call can't hold up the rest of the session. A `name` property can't replace the event's name.
+   */
+  track(name, props = {}) {
+    if (!this.sampled || typeof name !== "string" || !name) return;
+    let json;
+    try {
+      json = JSON.stringify(props ?? {});
+    } catch (err) {
+      this.log(`track('${name}') dropped: its properties can't be sent as JSON (circular, or a BigInt)`, err);
+      return;
+    }
+    const bytes = json === void 0 ? 0 : utf8Bytes(json);
+    if (bytes > MAX_PROPS_BYTES) {
+      this.log(`track('${name}') dropped: its properties are ${Math.ceil(bytes / 1024)} KB as JSON, over the 8 KB limit`);
+      return;
+    }
+    const copy = json === void 0 ? null : JSON.parse(json);
+    const data = copy && typeof copy === "object" && !Array.isArray(copy) ? copy : {};
+    if ("name" in data) this.log(`track('${name}'): its name property was left out; it can't replace the event name`);
+    this.push("custom", { ...data, name });
+  }
+  pending() {
+    return this.queue;
+  }
+  push(type, data) {
+    const now = Date.now();
+    this.queue.push({ type, t: Math.max(0, now - this.startMs), at: new Date(now).toISOString(), screen: this.screen, data });
+    if (this.queue.length > 1e3) this.queue.splice(0, this.queue.length - 1e3);
+    if (type === "screen" && !this.uploaded) void this.flush();
+  }
+  batch(events) {
+    const { model, os } = browserInfo();
+    let anon = store("local", KEY_ANON);
+    if (!anon) anon = store("local", KEY_ANON, uuid());
+    return {
+      appId: this.config.appId,
+      sdkVersion: REMOTE_SDK_VERSION,
+      session: {
+        id: this.sessionId,
+        startedAt: new Date(this.startMs).toISOString(),
+        userId: null,
+        anonymousId: anon,
+        device: {
+          platform: "web",
+          osVersion: os,
+          model,
+          appVersion: this.config.appVersion ?? null,
+          screenWidth: window.innerWidth,
+          screenHeight: window.innerHeight,
+          locale: typeof navigator !== "undefined" ? navigator.language : null
+        }
+      },
+      events
+    };
+  }
+  target(kind) {
+    const { supabase, endpoint } = this.config;
+    if (supabase) {
+      const base = supabase.url.replace(/\/+$/, "");
+      const key = supabase.anonKey;
+      const headers = key.startsWith("eyJ") ? { apikey: key, Authorization: `Bearer ${key}` } : { apikey: key };
+      return { url: `${base}/rest/v1/rpc/${kind === "ingest" ? "recap_ingest" : "recap_dom"}`, headers };
+    }
+    if (endpoint) {
+      const url = kind === "ingest" ? endpoint.url : endpoint.recordingsUrl;
+      return url ? { url, headers: endpoint.headers ?? {} } : null;
+    }
+    return null;
+  }
+  /**
+   * POST one batch. It goes as keepalive when it fits in what's left of the browser's keepalive
+   * allowance. With `exitOnly` it is only sent as keepalive (the page is closing), and refused otherwise.
+   */
+  async post(kind, body, exitOnly = false) {
+    const target = this.target(kind);
+    if (!target) return;
+    const json = JSON.stringify(this.config.supabase ? { payload: body } : body);
+    const size = utf8Bytes(json);
+    const keepalive = this.keepaliveBytes + size <= KEEPALIVE_LIMIT;
+    if (exitOnly && !keepalive) throw new Error("Recap: too large to send while the page closes");
+    if (keepalive) this.keepaliveBytes += size;
+    try {
+      const res = await this.fetchFn(target.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...target.headers },
+        body: json,
+        keepalive
+      });
+      if (!res.ok) throw Object.assign(new Error(`Recap: upload failed with HTTP ${res.status}`), { status: res.status });
+    } finally {
+      if (keepalive) this.keepaliveBytes -= size;
+    }
+  }
+  /** Send queued events (and recording chunks). Calls run one after another, never overlapping. */
+  flush() {
+    this.chain = this.chain.then(() => this.sendQueued()).catch(() => void 0);
+    return this.chain;
+  }
+  markUploaded() {
+    if (this.uploaded) return;
+    this.uploaded = true;
+    store("session", KEY_UPLOADED, this.sessionId);
+  }
+  async sendQueued() {
+    while (this.queue.length) {
+      const events = this.queue.splice(0, MAX_BATCH);
+      try {
+        await this.post("ingest", this.batch(events));
+      } catch (err) {
+        this.queue.unshift(...events);
+        this.log("upload failed; will retry", err);
+        return;
+      }
+      this.markUploaded();
+      this.log(`uploaded ${events.length} events`);
+    }
+    await this.sendDom();
+  }
+  /**
+   * The page is hidden or closing: send what fits in keepalive requests. A batch already on the way
+   * is left to finish (it went as keepalive if it fitted). Recording chunks only follow once the
+   * session is stored, because recap_dom drops chunks for sessions it doesn't know yet.
+   */
+  flushOnExit() {
+    if (!this.queue.length) {
+      this.sendDomOnExit();
+      return;
+    }
+    const events = this.queue.splice(0, MAX_BATCH);
+    this.post("ingest", this.batch(events), true).then(
+      () => {
+        this.markUploaded();
+        this.sendDomOnExit();
+      },
+      () => {
+        this.queue.unshift(...events);
+      }
+    );
+  }
+  sendDomOnExit() {
+    if (!this.uploaded || !this.domBuffer.length) return;
+    const room = KEEPALIVE_LIMIT - this.keepaliveBytes - 1e3;
+    if (room <= 0 || this.domBuffer[0].n > room) return;
+    const chunk = this.takeDomChunk(room);
+    this.post("dom", this.domPayload(chunk), true).catch(() => this.putBackDom(chunk));
+  }
+  // ---------------------------------------------------------------- recordings
+  startRecording() {
+    try {
+      const opt = this.config.recordings;
+      if (!opt || this.recordingBlocked) return;
+      const o = opt === true ? {} : opt;
+      const selectors = recordingSelectors(o);
+      if (!selectors) return;
+      const saved = store("session", KEY_REC);
+      const on = this.opts.recordIn === true || (saved !== null ? saved === "1" : Math.random() < (o.sampleRate ?? 1));
+      store("session", KEY_REC, on ? "1" : "0");
+      if (!on) {
+        this.log("recordings: this tab is not in the recorded share (recordings.sampleRate)");
+        return;
+      }
+      this.recOpts = o;
+      this.recSelectors = selectors;
+      if (this.pathUnrecorded()) {
+        this.recordPaused = true;
+        this.log(`recordings: not recording ${location.pathname} (recordings.excludePaths); the visit is still counted`);
+        return;
+      }
+      this.loadAndRecord();
+    } catch (err) {
+      this.log("recordings are off for this page: could not start the recorder", err);
+    }
+  }
+  /** Whether this page's path is in recordings.excludePaths. */
+  pathUnrecorded() {
+    const paths = this.recOpts?.excludePaths;
+    if (!paths?.length || typeof location === "undefined") return false;
+    return pathExcluded(location.pathname, paths);
+  }
+  /**
+   * A single-page app changed page: pause the recording on a page in recordings.excludePaths, and
+   * start it again (from a fresh snapshot) on one that isn't.
+   */
+  followPath() {
+    if (!this.recOpts || this.recordingBlocked || this.recordingEnded) return;
+    const unrecorded = this.pathUnrecorded();
+    if (unrecorded === this.recordPaused) return;
+    this.recordPaused = unrecorded;
+    if (unrecorded) {
+      if (this.live) this.log(`recording paused on ${location.pathname} (recordings.excludePaths); the visit is still counted`);
+      this.stopRecorder();
+    } else if (this.active) {
+      this.loadAndRecord();
+    }
+  }
+  /** Start rrweb, loading Recap's recorder first if needed. */
+  loadAndRecord() {
+    const o = this.recOpts;
+    const selectors = this.recSelectors;
+    if (!o || !selectors || this.live) return;
+    try {
+      const record = o.record ?? (o.useGlobalRrweb === true ? pageRecord() : void 0);
+      if (record) {
+        this.beginRecording(record, o, selectors);
+        return;
+      }
+      const src = o.src ?? _defaultRrwebSrc;
+      if (!src) {
+        this.log(
+          "recordings are on but rrweb isn't loaded: pass recordings.record (import { record } from 'rrweb'), recordings.src with the address of recap-rrweb.min.js, or useGlobalRrweb: true to use rrweb already on the page"
+        );
+        return;
+      }
+      const integrity = o.integrity ?? (o.src ? void 0 : _defaultRrwebIntegrity ?? void 0);
+      this.log(`loading the recorder from ${src}${integrity ? " (integrity checked)" : ""}`);
+      loadScript(src, integrity).then(
+        () => {
+          if (!this.active || this.recordingBlocked || this.recordingEnded || this.recordPaused || this.live) return;
+          const loaded = ownRecord() ?? pageRecord();
+          if (loaded) this.beginRecording(loaded, o, selectors);
+          else this.log(`recordings are off for this page: ${src} loaded but did not set window.rrweb.record`);
+        },
+        (err) => this.log(
+          `recordings are off for this page: could not load ${src} (blocked by a Content-Security-Policy, offline, or the wrong address)`,
+          err
+        )
+      );
+    } catch (err) {
+      this.log("recordings are off for this page: could not start the recorder", err);
+    }
+  }
+  /** Stop rrweb, keeping what was recorded so far for sending. */
+  stopRecorder() {
+    this.live = false;
+    const stop = this.stopRecording;
+    this.stopRecording = null;
+    stop?.();
+  }
+  beginRecording(record, o, selectors) {
+    if (this.recordingEnded) return;
+    const fps = canvasFps(o.canvas);
+    this.recordFn = record;
+    this.live = true;
+    const run = ++this.recordRun;
+    let stop;
+    try {
+      stop = record({
+        emit: (e) => {
+          if (run === this.recordRun) this.pushDom(e);
+        },
+        // Every field whose value is text, hidden fields included (not maskAllInputs, which skips them).
+        maskInputOptions: { ...MASK_INPUT_OPTIONS },
+        blockSelector: selectors.block,
+        // Text is replaced with * (same length, so the layout stays): the mask marker and editable
+        // regions always, plus maskText.
+        maskTextSelector: selectors.mask,
+        inlineStylesheet: true,
+        recordCanvas: fps > 0,
+        collectFonts: false,
+        sampling: { mousemove: 50, scroll: 100, input: "last", media: 800, ...fps > 0 ? { canvas: fps } : {} },
+        // Canvas frames as compressed pictures (a browser that can't make WebP sends PNG).
+        ...fps > 0 ? { dataURLOptions: { type: "image/webp", quality: 0.6 } } : {},
+        slimDOMOptions: { script: true, comment: true, headFavicon: true, headWhitespace: true, headMetaSocial: true }
+      });
+    } catch (err) {
+      this.recordFn = null;
+      this.live = false;
+      this.log("recordings are off for this page: rrweb could not start", err);
+      return;
+    }
+    if (!this.recordFn) {
+      stop?.();
+      return;
+    }
+    this.stopRecording = stop ?? null;
+    this.log(fps > 0 ? `recording the page for replay, canvas at ${fps} frames a second` : "recording the page for replay");
+  }
+  /** Stop recording this session and drop what's buffered. */
+  endRecording(reason) {
+    this.log(reason);
+    this.recordingEnded = true;
+    this.stopRecorder();
+    this.recordFn = null;
+    this.domBuffer = [];
+    this.domBytes = 0;
+  }
+  pushDom(event) {
+    if (!this.recordFn || this.recordingBlocked || this.recordPaused) return;
+    let e;
+    try {
+      e = this.cleaner.clean(event);
+    } catch (err) {
+      this.endRecording("recordings are off for this session: an event could not be cleaned");
+      this.log("clean error", err);
+      return;
+    }
+    const n = utf8Bytes(JSON.stringify(e));
+    if (e.type === 2) {
+      this.log(`full snapshot: ${Math.round(n / 1e3)} KB`);
+      if (this.config.debug && n > DOM_SNAPSHOT_WARN_BYTES && n <= DOM_EVENT_MAX_BYTES) {
+        console.warn(
+          `[Recap] full snapshot is ${(n / 1e6).toFixed(1)} MB, close to the ${DOM_EVENT_MAX_BYTES / 1e6} MB limit: above it, recordings stop for the session. Mark large parts data-recap-private, or trim inline images and styles.`
+        );
+      }
+    }
+    if (n > DOM_EVENT_MAX_BYTES) {
+      this.endRecording(`recordings are off for this session: the page is too large to record (${Math.round(n / 1e6)} MB)`);
+      return;
+    }
+    this.domBuffer.push({ t: Math.max(0, e.timestamp - this.startMs), e, n });
+    this.domBytes += n;
+    if (this.domBytes > DOM_BUFFER_MAX_BYTES) {
+      this.domBuffer = [];
+      this.domBytes = 0;
+      if (this.recordFn.takeFullSnapshot) {
+        this.log("recording buffer full while offline; starting again from a fresh snapshot");
+        this.recordFn.takeFullSnapshot(true);
+      } else {
+        this.endRecording("recordings are off for this session: too much recording waiting to be sent");
+      }
+      return;
+    }
+    if (this.domBytes >= DOM_CHUNK_BYTES && this.uploaded) void this.sendDom();
+  }
+  /** The oldest buffered events, up to maxBytes. Always at least one, so a big snapshot goes alone. */
+  takeDomChunk(maxBytes) {
+    const out = [];
+    let size = 0;
+    while (this.domBuffer.length && out.length < DOM_CHUNK_EVENTS) {
+      const next = this.domBuffer[0];
+      if (out.length && size + next.n > maxBytes) break;
+      out.push(next);
+      size += next.n;
+      this.domBuffer.shift();
+      this.domBytes -= next.n;
+    }
+    return out;
+  }
+  putBackDom(chunk) {
+    if (!this.recordFn) return;
+    this.domBuffer.unshift(...chunk);
+    this.domBytes += chunk.reduce((n, c) => n + c.n, 0);
+  }
+  domPayload(chunk) {
+    return { appId: this.config.appId, sessionId: this.sessionId, t: chunk[0]?.t ?? 0, events: chunk.map((c) => c.e) };
+  }
+  async sendDom() {
+    if (this.domSending || !this.uploaded || this.domBuffer.length === 0) return;
+    this.domSending = true;
+    try {
+      while (this.domBuffer.length) {
+        const chunk = this.takeDomChunk(DOM_CHUNK_BYTES);
+        try {
+          await this.post("dom", this.domPayload(chunk));
+          this.log(`uploaded ${chunk.length} recording events`);
+        } catch (err) {
+          const status = err.status;
+          if (status === 404) {
+            this.endRecording("recordings are off: run supabase/migrations/*_recap_dom.sql in your Supabase project");
+            break;
+          }
+          if (!retryable(err)) {
+            this.endRecording(`recordings are off for this session: the database refused a chunk (HTTP ${status})`);
+            break;
+          }
+          this.putBackDom(chunk);
+          this.log("recording upload failed; will retry", err);
+          break;
+        }
+      }
+    } finally {
+      this.domSending = false;
+    }
+  }
+  log(msg, err) {
+    if (!this.config.debug) return;
+    if (err) console.warn(`[Recap] ${msg}`, err);
+    else console.log(`[Recap] ${msg}`);
+  }
+}
+const KEY_CONSENT = "recap-consent";
 let _initialized = false;
+let _capturing = false;
 let _destroyFns = [];
+let _panelStops = [];
+let _config = {};
+let _scriptDefaults = {};
+let _remote = null;
+let _remoteConfig = null;
+let _unsampled = false;
+let _early = [];
+let _consent = null;
+let _switch;
+let _keyChecked;
+let _secretKey = null;
+let _sawExcludedPath = false;
+let _loggedReason = null;
+function consent() {
+  if (_consent === null) {
+    try {
+      const saved = localStorage.getItem(KEY_CONSENT);
+      _consent = saved === "granted" || saved === "denied" ? saved : "unknown";
+    } catch {
+      _consent = "unknown";
+    }
+  }
+  return _consent;
+}
+function mayKeep() {
+  const c = consent();
+  return c !== "denied" && !(_config.requireConsent === true && c !== "granted");
+}
+setSessionKeeping(mayKeep);
+function saveConsent(value) {
+  _consent = value;
+  try {
+    localStorage.setItem(KEY_CONSENT, value);
+  } catch {
+  }
+}
+function tabSwitch() {
+  if (_switch === void 0) _switch = typeof location !== "undefined" ? readTabSwitch(location.search) : null;
+  return _switch;
+}
+function connected() {
+  return _remoteConfig !== null || _remote !== null;
+}
+function debugOn() {
+  const sw = tabSwitch();
+  return _config.debug === true || sw === "on" || sw === "record";
+}
+function secretKey() {
+  const key = _remoteConfig?.supabase?.anonKey ?? _config.supabase?.anonKey;
+  if (key !== _keyChecked) {
+    _keyChecked = key;
+    _secretKey = secretKeyKind(key) ?? secretKeyKind(_config.supabase?.anonKey);
+    if (_secretKey) console.error(secretKeyMessage(_secretKey));
+  }
+  return _secretKey;
+}
+function pageBlock() {
+  const sw = tabSwitch();
+  if (sw === "off") return "switched-off";
+  const live = connected();
+  if (!(_config.allowInFrames ?? !live) && inFrame()) return "in-frame";
+  if (secretKey()) return "secret-key";
+  const hosts = _config.hosts;
+  const hostname = typeof location !== "undefined" ? location.hostname : "";
+  if (hosts && sw !== "on" && sw !== "record" && !hostAllowed(hostname, hosts)) return "host-not-listed";
+  if ((_config.respectGPC ?? live) && gpcOn()) return "gpc";
+  return null;
+}
+function blockReason() {
+  const page = pageBlock();
+  if (page) return page;
+  if (typeof location !== "undefined" && pathExcluded(location.pathname, _config.excludePaths)) return "excluded-path";
+  const c = consent();
+  if (c === "denied") return "opted-out";
+  if (_config.requireConsent && c !== "granted") return "consent-needed";
+  return null;
+}
+function allowed() {
+  return blockReason() === null;
+}
+function currentStatus() {
+  if (!_initialized) return { running: false, recording: false, reason: "not-started" };
+  const reason = blockReason() ?? (_capturing ? "running" : "not-started");
+  const running = reason === "running";
+  return { running, recording: running && (_remote?.isRecordingPage() ?? false), reason };
+}
+function explain(reason) {
+  switch (reason) {
+    case "switched-off":
+      return "?recap=off is set for this tab; open the page with ?recap=auto to clear it";
+    case "in-frame":
+      return "the page is inside an iframe; set allowInFrames: true to run there";
+    case "secret-key":
+      return "the Supabase key is a secret key; use the anon or publishable key";
+    case "host-not-listed":
+      return `${location.hostname} is not in hosts; add ?recap=on to the address to test here`;
+    case "excluded-path":
+      return `${location.pathname} matches excludePaths`;
+    case "gpc":
+      return "this browser sends Global Privacy Control (respectGPC)";
+    case "opted-out":
+      return "Recap.optOut() was called in this browser; Recap.optIn() undoes it";
+    case "consent-needed":
+      return "requireConsent is on and Recap.optIn() has not been called";
+    default:
+      return reason;
+  }
+}
+function reportStatus() {
+  if (!_initialized || !debugOn()) return;
+  const { reason } = currentStatus();
+  if (reason === _loggedReason) return;
+  _loggedReason = reason;
+  if (reason === "running") {
+    console.log(`[Recap] running: ${connected() ? "sending sessions to the dashboard" : "keeping data in this browser"}`);
+  } else {
+    console.log(`[Recap] not running: ${reason} (${explain(reason)})`);
+  }
+}
+function onExcludedPath() {
+  if (_sawExcludedPath) return;
+  _sawExcludedPath = true;
+  _remote?.blockRecording("recordings are off for the rest of this page: it went to a page in excludePaths");
+}
+function capture(e) {
+  const reason = blockReason();
+  if (reason) {
+    if (reason === "excluded-path") onExcludedPath();
+    reportStatus();
+    return;
+  }
+  if (!_remote) connectIfAllowed();
+  reportStatus();
+  push(e);
+  if (_remote) _remote.handle(e);
+  else if (_early.length < 200) _early.push(e);
+}
+function given(config) {
+  const out = {};
+  for (const [k, v] of Object.entries(config)) if (v !== void 0) out[k] = v;
+  return out;
+}
+function refreshLabels() {
+  setLabelMode(_config.labels ?? (connected() ? "attributes" : "text"));
+}
+function sinkConfig(rc) {
+  return {
+    ...rc,
+    ...debugOn() ? { debug: true } : {},
+    ...rc.stripQueryParams === void 0 && _config.stripQueryParams === false ? { stripQueryParams: false } : {}
+  };
+}
+function connectIfAllowed() {
+  if (_remote || _unsampled || !_remoteConfig || !_capturing || !allowed()) return;
+  try {
+    const sw = tabSwitch();
+    const sink = new RemoteSink(sinkConfig(_remoteConfig), void 0, {
+      sampleIn: sw === "on" || sw === "record",
+      recordIn: sw === "record"
+    });
+    if (_sawExcludedPath) sink.blockRecording("recordings are off for this page: it was on a page in excludePaths");
+    if (!sink.start()) {
+      _unsampled = true;
+      _early = [];
+      return;
+    }
+    _remote = sink;
+    for (const e of _early) sink.handle(e);
+    _early = [];
+  } catch (err) {
+    console.error("[Recap] Could not connect:", err);
+  }
+}
 const Recap = {
   /**
-   * Initialize the tracker with optional config.
-   * Safe to call multiple times — subsequent calls are no-ops.
+   * Start Recap, or change its settings. The first call starts capturing; later calls change only
+   * the settings they pass (panel, labels, screen names, consent, dashboard connection). On a page
+   * the gate stops (see status()), nothing starts.
    */
   init(config = {}) {
-    if (_initialized) return;
-    _initialized = true;
+    _config = { ..._scriptDefaults, ..._config, ...given(config) };
     if (config.sessionName) setSessionName(config.sessionName);
     if (config.endpoint) setEndpoint(config.endpoint);
-    const strip = config.stripQueryParams !== false;
-    void purgeOldSessions();
-    const stopBuffer = initBuffer(async (events) => {
-      await saveEvents(events);
-      if (hasEndpoint()) await sendBeaconBatch(events);
-    });
-    _destroyFns.push(stopBuffer);
-    const stopClicks = initClickCapture((e) => push(e), strip);
-    const stopScroll = initScrollCapture((e) => push(e), strip);
-    const stopNav = initNavigationCapture((e) => {
-      push(e);
-      if (e.method !== "pageload") refreshScrollCapture();
-    }, strip);
-    _destroyFns.push(stopClicks, stopScroll, stopNav);
-    function togglePanel() {
-      if (isPanelOpen()) {
-        closePanel();
-      } else {
-        void flush().then(() => openPanel());
-      }
+    if (!_remoteConfig) _remoteConfig = remoteFrom(_config);
+    setScreenNamer(_config.screenName);
+    refreshLabels();
+    _initialized = true;
+    const starting = !_capturing && pageBlock() === null;
+    if (starting) {
+      _capturing = true;
+      startCapture(_config);
     }
-    const shortcut = config.shortcut ?? "Alt+Shift+Y";
-    const onKey = (e) => {
-      if (e.repeat) return;
-      if (matchesShortcut(e, shortcut)) {
-        e.preventDefault();
-        togglePanel();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    _destroyFns.push(() => window.removeEventListener("keydown", onKey, true));
-    if (config.touchTrigger !== false) {
-      const touchTriggerOptions = {};
-      if (config.touchTriggerFingers !== void 0) {
-        touchTriggerOptions.fingerCount = config.touchTriggerFingers;
-      }
-      if (config.touchTriggerHoldMs !== void 0) {
-        touchTriggerOptions.holdMs = config.touchTriggerHoldMs;
-      }
-      const stopTouchTrigger = initTouchTrigger(togglePanel, touchTriggerOptions);
-      _destroyFns.push(stopTouchTrigger);
-    }
-    if (config.showPanel) {
-      if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", () => void openPanel(), { once: true });
-      } else {
-        void openPanel();
-      }
-    }
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") void flush();
-    });
+    applyPanel(starting ? _config.showPanel === true : config.showPanel === true);
+    connectIfAllowed();
+    reportStatus();
+  },
+  /**
+   * Send this session to your Recap dashboard as well (Supabase or an endpoint). Call init() first.
+   * Safe to call more than once; only the first settings are used. With `requireConsent`, the
+   * connection starts once the visitor opts in. The live-site defaults apply from here on: the
+   * panel is off unless `panel: true`, labels come from attributes, GPC is respected and nothing
+   * runs inside an iframe.
+   */
+  connect(config) {
+    if (!_remoteConfig) _remoteConfig = config;
+    refreshLabels();
+    if (_initialized) applyPanel(false);
+    connectIfAllowed();
+    reportStatus();
+  },
+  /**
+   * The visitor agreed to analytics: start recording (and sending, if connected). Remembered in
+   * this browser. Needed only with `requireConsent`, or after optOut().
+   */
+  optIn() {
+    const was = _capturing && allowed();
+    saveConsent("granted");
+    resumeAfterOptIn(was);
+    reportStatus();
+  },
+  /**
+   * The visitor said no: stop recording and sending, and delete everything not yet sent.
+   * Remembered in this browser until optIn().
+   */
+  optOut() {
+    saveConsent("denied");
+    stopAfterOptOut();
+    reportStatus();
+  },
+  /** Whether Recap is recording now: started, and not stopped by the gate, consent or opt-out. */
+  isRecording() {
+    return _capturing && allowed();
+  },
+  /**
+   * Whether Recap is running on this page and, if not, why: `{ running, recording, reason }`.
+   * `recording` is true while this tab's page is recorded for replay. `reason` is `'running'`, or
+   * what stops it: `'not-started'`, `'host-not-listed'`, `'excluded-path'`, `'gpc'`, `'opted-out'`,
+   * `'consent-needed'`, `'in-frame'`, `'secret-key'` or `'switched-off'`.
+   */
+  status() {
+    return currentStatus();
+  },
+  /** Record a custom event, e.g. Recap.track('added_to_basket', { sku: 'A1' }). Sent only when connected. */
+  track(name, props = {}) {
+    if (!allowed()) return;
+    _remote?.track(name, props);
   },
   /** Manually flush the event buffer. */
   flush() {
-    return flush();
+    return Promise.all([flush(), _remote?.flush()]).then(() => void 0);
   },
   /** Get the current session ID. */
   getSessionId() {
@@ -3091,9 +4368,138 @@ const Recap = {
   destroy() {
     _destroyFns.forEach((fn) => fn());
     _destroyFns = [];
+    _panelStops.forEach((fn) => fn());
+    _panelStops = [];
+    _remote?.stop();
+    _remote = null;
+    _remoteConfig = null;
+    _unsampled = false;
+    _early = [];
+    _config = {};
+    _consent = null;
+    _switch = void 0;
+    _keyChecked = void 0;
+    _secretKey = null;
+    _sawExcludedPath = false;
+    _loggedReason = null;
+    _purged = false;
+    setScreenNamer(null);
+    setLabelMode("text");
     _initialized = false;
+    _capturing = false;
   }
 };
+function stopAfterOptOut() {
+  _remote?.discard();
+  _remote = null;
+  _early = [];
+  _unsampled = false;
+  forgetRemoteSession();
+  resetSessionId();
+  clearBuffer();
+  void deleteLocalData();
+}
+function resumeAfterOptIn(wasRecording) {
+  if (!_capturing) return;
+  purgeOnce();
+  connectIfAllowed();
+  if (!wasRecording && allowed()) emitCurrentPage();
+}
+function onConsentChangedElsewhere(e) {
+  if (e.key !== KEY_CONSENT && e.key !== null) return;
+  const was = _capturing && allowed();
+  _consent = null;
+  if (consent() === "denied") stopAfterOptOut();
+  else if (consent() === "granted") resumeAfterOptIn(was);
+  reportStatus();
+}
+function setScriptDefaults(config) {
+  _scriptDefaults = given(config);
+}
+let _purged = false;
+function purgeOnce() {
+  if (_purged || !mayKeep()) return;
+  _purged = true;
+  void purgeOldSessions();
+}
+function startCapture(config) {
+  const strip = config.stripQueryParams !== false;
+  purgeOnce();
+  const stopBuffer = initBuffer(async (events) => {
+    await saveEvents(events);
+    if (hasEndpoint()) await sendBeaconBatch(events);
+  });
+  _destroyFns.push(stopBuffer);
+  window.addEventListener("storage", onConsentChangedElsewhere);
+  _destroyFns.push(() => window.removeEventListener("storage", onConsentChangedElsewhere));
+  const stopClicks = initClickCapture(capture, strip);
+  const stopScroll = initScrollCapture(capture, strip);
+  const stopNav = initNavigationCapture((e) => {
+    capture(e);
+    if (e.method !== "pageload") refreshScrollCapture();
+  }, strip);
+  _destroyFns.push(stopClicks, stopScroll, stopNav);
+  const onHide = () => {
+    if (document.visibilityState === "hidden") void flush();
+  };
+  document.addEventListener("visibilitychange", onHide);
+  _destroyFns.push(() => document.removeEventListener("visibilitychange", onHide));
+}
+function togglePanel() {
+  if (isPanelOpen()) {
+    closePanel();
+  } else {
+    void flush().then(() => openPanel());
+  }
+}
+function panelOn() {
+  return _capturing && pageBlock() === null && (_config.panel ?? !connected());
+}
+function applyPanel(show) {
+  _panelStops.forEach((fn) => fn());
+  _panelStops = [];
+  const c = _config;
+  if (!panelOn()) {
+    if (isPanelOpen()) closePanel();
+    return;
+  }
+  if (c.shortcut !== false) {
+    const shortcut = c.shortcut ?? "Alt+Shift+Y";
+    const onKey = (e) => {
+      if (e.repeat) return;
+      if (matchesShortcut(e, shortcut)) {
+        e.preventDefault();
+        togglePanel();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    _panelStops.push(() => window.removeEventListener("keydown", onKey, true));
+  }
+  if (c.touchTrigger !== false) {
+    const touchTriggerOptions = {};
+    if (c.touchTriggerFingers !== void 0) touchTriggerOptions.fingerCount = c.touchTriggerFingers;
+    if (c.touchTriggerHoldMs !== void 0) touchTriggerOptions.holdMs = c.touchTriggerHoldMs;
+    _panelStops.push(initTouchTrigger(togglePanel, touchTriggerOptions));
+  }
+  if (show) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => void openPanel(), { once: true });
+    } else {
+      void openPanel();
+    }
+  }
+}
+function remoteFrom(config) {
+  if (config.remote) return config.remote;
+  if (!config.supabase?.url || !config.supabase.anonKey) return null;
+  return {
+    appId: config.appId || (typeof location !== "undefined" ? location.hostname : "") || "web",
+    supabase: { url: config.supabase.url, anonKey: config.supabase.anonKey },
+    ...config.appVersion ? { appVersion: config.appVersion } : {},
+    ...config.recordings ? { recordings: config.recordings } : {},
+    ...config.debug ? { debug: true } : {}
+  };
+}
 function matchesShortcut(e, shortcut) {
   const isMac = typeof navigator !== "undefined" && (navigator.platform?.toLowerCase().includes("mac") || navigator.userAgentData?.platform?.toLowerCase().includes("mac"));
   const parts = shortcut.toUpperCase().split("+");
@@ -3106,46 +4512,9 @@ function matchesShortcut(e, shortcut) {
   const codeKey = e.code.replace(/^Key/, "").replace(/^Digit/, "");
   return codeKey === key && (!needsCtrl || ctrlOrMeta) && (!needsShift || e.shiftKey) && (!needsMeta || e.metaKey) && (!needsAlt || e.altKey);
 }
-function readScriptConfig() {
-  let script = null;
-  if (typeof document !== "undefined" && document.currentScript) {
-    script = document.currentScript;
-  } else {
-    const scripts = document.querySelectorAll("script[src]");
-    for (const s of Array.from(scripts)) {
-      if (s.src.includes("recap")) {
-        script = s;
-        break;
-      }
-    }
-  }
-  if (!script || !("dataset" in script)) return {};
-  const el = script;
-  const config = {};
-  if (el.dataset["sessionName"]) config.sessionName = el.dataset["sessionName"];
-  if (el.dataset["showPanel"] === "true") config.showPanel = true;
-  if (el.dataset["endpoint"]) config.endpoint = el.dataset["endpoint"];
-  if (el.dataset["shortcut"]) config.shortcut = el.dataset["shortcut"];
-  if (el.dataset["stripQueryParams"] === "false") config.stripQueryParams = false;
-  if (el.dataset["touchTrigger"] === "false") config.touchTrigger = false;
-  if (el.dataset["touchTriggerFingers"]) {
-    config.touchTriggerFingers = parseInt(el.dataset["touchTriggerFingers"], 10);
-  }
-  if (el.dataset["touchTriggerHoldMs"]) {
-    config.touchTriggerHoldMs = parseInt(el.dataset["touchTriggerHoldMs"], 10);
-  }
-  return config;
-}
-if (typeof window !== "undefined" && typeof document !== "undefined") {
-  const autoConfig = readScriptConfig();
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => Recap.init(autoConfig), { once: true });
-  } else {
-    Recap.init(autoConfig);
-  }
-}
 export {
   Recap,
   Recap as default,
+  setScriptDefaults,
   summarize
 };
