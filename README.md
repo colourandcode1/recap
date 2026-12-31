@@ -120,8 +120,8 @@ Set `data-endpoint` on the script tag to a URL you control. Recap then posts cap
 ## Development
 
 ```bash
-git clone https://github.com/tonyarbor/recap-ux.git
-cd recap-ux
+git clone https://github.com/colourandcode1/recap.git
+cd recap
 npm install
 npm run dev          # Watch mode with example page
 npm test             # Run unit tests
@@ -136,7 +136,9 @@ Contributions welcome. Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before
 
 ## Licence
 
-MIT © [Tony Craig](https://www.npmjs.com/~tonyarbor)
+MIT © [Tony Craig](https://www.tonycraig.co)
+
+If you use Recap in your own work, you need to give attribution to Recap: keep the copyright and permission notice from [`LICENSE`](./LICENSE) with every copy or substantial portion of the code.
 
 ---
 
